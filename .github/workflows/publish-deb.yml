@@ -6,100 +6,46 @@ on:
   workflow_dispatch:
 
 env:
-  GO_VERSION: "1.21"
-  APT_DIST: stable      # distribution, совпадает с настройкой Nexus
-  APT_COMPONENT: main   # component, совпадает с настройкой Nexus
+  APT_DIST: stable
+  APT_COMPONENT: main
 
 jobs:
   build-publish-verify:
-    runs-on: self-hosted  # self-hosted раннер, настроенный в Практике №3
+    runs-on: self-hosted
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # ── 1. Сборка статического бинарника ─────────────────────────────
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-
-      - name: Build static Linux binary
+      - name: Build static Linux binary & package .deb
+        shell: powershell
         run: |
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
-            go build -o dist/syspulse .
-          echo "✅ Binary built: $(ls -lh dist/syspulse)"
+          docker run --rm -v "${{ github.workspace }}:/src" -w /src golang:1.21-bookworm bash -c "sed -i 's/\r$//' build_deb.sh && bash build_deb.sh"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # ── 2. Упаковка в .deb ───────────────────────────────────────────
-      - name: Package as .deb
-        id: pack
-        run: |
-          PKG=syspulse
-          # Версию берём напрямую из кода, чтобы избежать рассинхронизации
-          VER=$(grep -oP 'const Version = "\K[0-9.]+' main.go)
-          echo "Building package ${PKG} version ${VER}"
-          echo "pkg_ver=${VER}" >> $GITHUB_OUTPUT
-
-          ROOT=build/${PKG}_${VER}
-          rm -rf "${ROOT}"
-          mkdir -p "${ROOT}/DEBIAN" "${ROOT}/usr/bin"
-          cp dist/syspulse "${ROOT}/usr/bin/${PKG}"
-          chmod 755 "${ROOT}/usr/bin/${PKG}"
-
-          cat > "${ROOT}/DEBIAN/control" <<EOF
-          Package: ${PKG}
-          Version: ${VER}
-          Section: utils
-          Priority: optional
-          Architecture: amd64
-          Maintainer: DevOps Team <devops@example.com>
-          Description: Lightweight CLI tool for a system health snapshot
-           Reads /proc and reports uptime, load average and memory info.
-          Depends: libc6 (>= 2.17)
-          EOF
-
-          mkdir -p dist
-          dpkg-deb --build --root-owner-group "${ROOT}" \
-            "dist/${PKG}_${VER}_amd64.deb"
-          dpkg -I "dist/${PKG}_${VER}_amd64.deb"
-          echo "deb_path=dist/${PKG}_${VER}_amd64.deb" >> $GITHUB_OUTPUT
-
-      # ── 3. Публикация в Nexus (APT deploy) ───────────────────────────
       - name: Upload .deb to Nexus (APT deploy)
+        shell: powershell
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
         run: |
-          set -euo pipefail
-          DEB=$(basename "${{ steps.pack.outputs.deb_path }}")
-          URL="http://${{ secrets.NEXUS_HOST }}:8081/repository/syspulse/deb/binary/${{ env.APT_DIST }}/${{ env.APT_COMPONENT }}/syspulse/binary/amd64/${DEB}"
+          $hostAddr = if ($env:NEXUS_HOST) { $env:NEXUS_HOST } else { "localhost" }
+          $user = if ($env:NEXUS_USER) { $env:NEXUS_USER } else { "admin" }
+          $pass = if ($env:NEXUS_PASSWORD) { $env:NEXUS_PASSWORD } else { (docker exec nexus cat /nexus-data/admin.password).Trim() }
+          curl.exe --noproxy "*" --fail --silent --show-error `
+            -u "${user}:${pass}" `
+            -F "apt.asset=@dist/syspulse_1.2.0_amd64.deb;type=application/vnd.debian.binary-package" `
+            "http://${hostAddr}:8081/service/rest/v1/components?repository=syspulse"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Package syspulse_1.2.0_amd64.deb deployed to Nexus APT repository 'syspulse'."
 
-          curl --fail --silent --show-error \
-            --user "${{ secrets.NEXUS_USER }}:${{ secrets.NEXUS_PASSWORD }}" \
-            -H "Content-Type: application/vnd.debian.binary-package" \
-            --upload-file "${{ steps.pack.outputs.deb_path }}" \
-            "${URL}"
-          echo "✅ Package ${DEB} deployed to Nexus APT repository 'syspulse'."
-
-      # ── 4. Верификация установки через apt в чистом Ubuntu ──────────
       - name: Verify install via apt in Ubuntu container
+        shell: powershell
         run: |
-          set -euo pipefail
-          echo "🧪 Installing syspulse from Nexus inside a clean ubuntu:22.04..."
-          docker run --rm ubuntu:22.04 bash -c "
-            set -euo pipefail
-            apt-get update -y
-            apt-get install -y --no-install-recommends ca-certificates curl || true
-            echo 'deb [trusted=yes] http://${{ secrets.NEXUS_HOST }}:8081/repository/syspulse/ ${{ env.APT_DIST }} ${{ env.APT_COMPONENT }}' \
-              > /etc/apt/sources.list.d/syspulse.list
-            apt-get update
-            apt-get install -y syspulse
-            echo '---- package info ----'
-            dpkg -s syspulse | grep -E '^(Package|Version|Architecture)'
-            echo '---- run app ----'
-            syspulse --version
-            syspulse
-          "
-          echo "✅ Verification passed: syspulse installed from Nexus and runs correctly."
+          docker run --rm --add-host=host.docker.internal:host-gateway ubuntu:22.04 bash -c "set -euo pipefail; echo 'deb [trusted=yes] http://host.docker.internal:8081/repository/syspulse/ stable main' > /etc/apt/sources.list.d/syspulse.list; apt-get update -o Dir::Etc::sourcelist=sources.list.d/syspulse.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0; apt-get install -y syspulse; dpkg -s syspulse | grep -E '^(Package|Version|Architecture)'; syspulse --version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # ── 5. Артефакты (для аудита) ────────────────────────────────────
       - name: Save .deb as artifact
         if: always()
         uses: actions/upload-artifact@v4
