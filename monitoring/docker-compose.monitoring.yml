@@ -1,0 +1,97 @@
+# monitoring/docker-compose.monitoring.yml
+# Независимый «слой наблюдаемости» — не описывает чужие сервисы,
+# а подключается к их сетям (external: true).
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle   # позволяет reload конфигурации без рестарта (POST /-/reload)
+    ports:
+      - "9090:9090"              # UI Prometheus (минимум наружных портов!)
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts:/etc/prometheus/alerts:ro
+      - prometheus_data:/prometheus
+    networks:
+      - monitoring_net
+      - app_net                  # внешняя: до app-db (П-2)
+      - mattermost_network       # внешняя: до стека П-4 (проверка достижимости)
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-oss:11.1.0
+    container_name: grafana
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    volumes:
+      - grafana_data:/var/lib/grafana
+      # Автосоздание data source (IaC): дашборды/алерты поверх неё — в UI
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+    networks:
+      - monitoring_net
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.1
+    container_name: node-exporter
+    command:
+      - --path.rootfs=/host
+    pid: host                    # видеть процессы хоста
+    volumes:
+      - /:/host:ro
+    # Порт НЕ публикуется наружу — метрики потребляет только Prometheus внутри сети
+    networks:
+      - monitoring_net
+    restart: unless-stopped
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    ports:
+      - "9100:8080"              # UI cAdvisor; не конфликтует с app:8080 и nexus:8081
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    privileged: true
+    networks:
+      - monitoring_net
+    restart: unless-stopped
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    container_name: postgres-exporter
+    environment:
+      # Посвящённая read-only-роль exporter (pg_read_all_stats)
+      DATA_SOURCE_NAME: postgresql://exporter:${PG_EXPORTER_PASSWORD}@app-db:5432/appdb?sslmode=disable
+    networks:
+      - monitoring_net
+      - app_net                  # внешняя: здесь слушает app-db из Практики №2
+    restart: unless-stopped
+
+networks:
+  monitoring_net:
+    driver: bridge
+  app_net:
+    name: devops-practice-2_app_net
+    external: true
+  mattermost_network:
+    external: true
+
+volumes:
+  prometheus_data:
+  grafana_data:
